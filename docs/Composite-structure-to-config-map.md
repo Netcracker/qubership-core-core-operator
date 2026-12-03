@@ -186,8 +186,8 @@ The ownership check mechanism allows **dynamic handover of ConfigMap management*
    - Calls **CompositeStructureTransformer** to parse Composite Structure
    - Serializes to JSON
    - Gets Composite CR from **CompositeCRHolder** (for owner reference)
-   - Calls **ConfigMapWriter** to persist (async with retry)
-8. **ConfigMapWriter** calls **ConfigMapClient** to create/update ConfigMap with owner reference
+   - Calls **K8sResourceWriter** to persist (async with retry)
+8. **K8sResourceWriter** calls **ConfigMapClient** to create/update ConfigMap with owner reference
 
 ### Key Features
 
@@ -208,7 +208,7 @@ sequenceDiagram
     participant CDI as CDI Event Bus
     participant Listener as CompositeStructureChangeListener
     participant Transformer as CompositeStructureTransformer
-    participant Writer as ConfigMapWriter
+    participant Writer as K8sResourceWriter
     participant ConfigClient as ConfigMapClient
     participant K8s as Kubernetes API
 
@@ -291,7 +291,7 @@ sequenceDiagram
 - **ConsulLongPoller**: Consul integration with long-polling pattern (blocking queries)
 - **CompositeStructureChangeListener**: CDI event observer; orchestrates transformation and persistence
 - **CompositeStructureTransformer**: Parses Consul KV entries to `CompositeStructureConfigMapPayload`
-- **ConfigMapWriter**: Kubernetes persistence with async writes and retry logic (10 retries, exponential backoff)
+- **K8sResourceWriter**: Kubernetes persistence with async writes and retry logic (10 retries, exponential backoff)
 
 ### Key Supporting Components
 
@@ -334,7 +334,7 @@ classDiagram
     class CompositeStructureTransformer {
         +transform(entries)
     }
-    class ConfigMapWriter {
+    class K8sResourceWriter {
         +requestUpdate(name, payload, owner)
     }
 
@@ -345,8 +345,95 @@ classDiagram
     ConsulLongPoller --> CompositeStructureChangeListener : fires event
     CompositeStructureChangeListener --> CompositeCRHolder : gets CR
     CompositeStructureChangeListener --> CompositeStructureTransformer : uses
-    CompositeStructureChangeListener --> ConfigMapWriter : uses
-    ConfigMapWriter --> ConfigMapClient : creates/updates
+    CompositeStructureChangeListener --> K8sResourceWriter : uses
+    K8sResourceWriter --> ConfigMapClient : creates/updates
 ```
 
 ---
+## Baseline ReferenceGrant (Istio)
+
+### Purpose
+With `SERVICE_MESH_TYPE=Istio`, fallback HTTPRoutes of satellite namespaces point at Services of the baseline
+(`public-gateway-service`, `private-gateway-service`, `internal-fallback-gateway-istio`). A cross-namespace backendRef
+needs a Gateway API `ReferenceGrant` in the baseline namespace. core-operator keeps the grant
+`composite-fallback-routes` in sync with the composite structure received from Consul. It uses the same event flow as
+the `topology` ConfigMap:
+
+`CompositeStructureChangeListener` → `ReferenceGrantPublisher` → `K8sResourceWriter` → `ReferenceGrantClient`
+
+### Content
+- `spec.from`: `HTTPRoute` in the **origin and peer** namespace of every satellite. Controller namespaces are skipped.
+- `spec.to`: Services `public-gateway-service`, `private-gateway-service`, `internal-fallback-gateway-istio`.
+- Labels: `app.kubernetes.io/name`, `part-of`, `managed-by`, `managed-by-operator`, `processed-by-operator`.
+  There is no sessionId label, the same as for `topology`.
+- With no satellites there is nothing to grant. `spec.from` must not be empty, so the grant is deleted instead.
+
+### Where the grant exists
+The grant exists in **exactly one** baseline namespace:
+
+| Baseline layout | Grant lives in | Other baseline namespaces |
+|---|---|---|
+| No blue-green | the baseline (origin) namespace | - |
+| Blue-green | the baseline **controller** namespace | origin and peer namespaces have no grant |
+
+The holding namespace is taken from the baseline roles in the Consul structure (`baseline.controller()`, otherwise
+`baseline.origin()`). If the structure has no baseline, the Composite CR of the namespace is used instead
+(`controllerNamespace`, otherwise `originNamespace`).
+
+A namespace that is **not** the holder removes its own grant, if it owns it (`ReferenceGrantClient.remove`). So when a
+controller appears for an existing baseline, the origin's `CompositeStructureChangeListener` receives the structure
+update and the origin deletes its grant, while the controller creates its own.
+
+### Long-polling Consul: all baseline namespaces keep doing it
+Only one namespace holds the grant, but **every baseline namespace** (controller, origin and peer) keeps long-polling
+`composite/{compositeId}/structure`. The origin and peer must keep watching: they only learn that a controller appeared,
+or that roles changed, from the structure update, and then they have to remove their grant.
+
+`CompositeStructureWatcher` re-evaluates this on its periodic check (`cloud.composite.structure.sync.check-interval`,
+5 minutes by default):
+
+```
+poll = ownsTopologyConfigMap  ||  (referenceGrantPublisher.isActive() && ownsReferenceGrant)
+```
+
+- `isActive()`: `SERVICE_MESH_TYPE=Istio` and the Composite CR of this namespace is a baseline. Satellites never poll
+  for the grant.
+- `ownsReferenceGrant`: the grant is absent, or its `app.kubernetes.io/managed-by` label is `core-operator`.
+  A baseline namespace without a grant (an origin or peer, or a holder that has not written it yet) therefore counts as
+  owning it and keeps polling.
+- The long-poll stops only when **both** conditions are false: another owner took the grant and core-operator no
+  longer owns `topology`. The next periodic check starts it again if ownership comes back.
+- If core-operator owns `topology`, the long-poll runs regardless of the mesh type and the grant, as before.
+
+### Ownership
+Ownership uses the same mechanism as for `topology` (`OwnedResourceClient`), with one difference:
+
+| Existing object | `topology` ConfigMap | ReferenceGrant |
+|---|---|---|
+| does not exist | owned | owned |
+| `managed-by: core-operator` | owned | owned |
+| no `managed-by` label | owned (taken over) | **not owned**: created by someone else (for example Helm), never taken over, updated or deleted |
+| other `managed-by` value | not owned | not owned |
+
+Ownership is checked in two places:
+1. Periodically by the watcher, to decide whether to long-poll (see above).
+2. Before each write or delete, which re-reads the grant. The write sends the read `resourceVersion` for optimistic
+   locking. If something else changes the grant in between, Kubernetes answers 409, the retry re-reads it and
+   re-checks ownership.
+
+### Write behaviour
+- Writes run asynchronously in `K8sResourceWriter` with exponential backoff, up to 10 attempts or 5 minutes.
+- A 4xx response other than 408/409/429 aborts retrying (`NonRetryableK8sException`). 409, 5xx and I/O errors are retried.
+- The grant has no status, so nothing is tracked after a successful apply.
+- The publishers for `topology` and for the grant are independent: a failure of one does not block the other.
+- The grant has no owner reference, so it survives a re-create of the Composite CR.
+- Publishing happens from the Consul update only. `BaseCompositeReconciler` doesn't publish it, because the structure
+  derived from a baseline CR has no satellites.
+
+### Deployment
+- `SERVICE_MESH_TYPE` (`Core` or `Istio`, default `Core`) is passed to the operator through the deployment env.
+- `helm-templates/core-operator/templates/referencegrant-rbac.yaml` renders a Role and RoleBinding for an Istio baseline
+  only (`BASELINE_ORIGIN` is empty). It has no `*`: `get`, `update`, `patch` and `delete` are limited by
+  `resourceNames: composite-fallback-routes`, and `create` can't be limited by name. The RBAC is rendered in every
+  baseline namespace, because origin and peer need `delete`.
+- The grant must not be rendered by the mesh-config chart, since an unlabeled grant is never taken over.

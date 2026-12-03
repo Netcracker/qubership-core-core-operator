@@ -1,6 +1,7 @@
 package com.netcracker.core.declarative.service.composite;
 
 import com.netcracker.core.declarative.client.k8s.ConfigMapClient;
+import com.netcracker.core.declarative.client.k8s.ReferenceGrantClient;
 import com.netcracker.core.declarative.service.composite.consul.CompositeStructureUpdateEvent;
 import com.netcracker.core.declarative.service.composite.consul.longpoll.ConsulLongPoller;
 import com.netcracker.core.declarative.service.composite.consul.longpoll.LongPollSession;
@@ -17,9 +18,9 @@ import java.util.concurrent.TimeUnit;
 /**
  * Watches Consul for composite structure changes using long-polling.
  * <p>
- * Periodically checks if the {@value TopologyConfigMap#NAME} ConfigMap is managed by core-operator.
- * If managed, starts watching the Consul path {@code composite/{compositeId}/structure};
- * otherwise stops watching. This allows another operator to take over ConfigMap management when needed.
+ * Periodically checks if the {@value TopologyConfigMap#NAME} ConfigMap or the baseline ReferenceGrant
+ * is managed by core-operator. If either is managed, starts watching the Consul path {@code composite/{compositeId}/structure};
+ * otherwise stops watching. This allows another operator to take over management of these resources when needed.
  * <p>
  * Structure updates are handled by {@link CompositeStructureChangeListener}.
  * <p>
@@ -34,6 +35,8 @@ public class CompositeStructureWatcher {
 
     private final ConsulLongPoller consulLongPoller;
     private final ConfigMapClient configMapClient;
+    private final ReferenceGrantClient referenceGrantClient;
+    private final ReferenceGrantPublisher referenceGrantPublisher;
     private final ScheduledExecutorService scheduler;
     private final String namespace;
     private final boolean featureEnabled;
@@ -48,9 +51,13 @@ public class CompositeStructureWatcher {
             @ConfigProperty(name = "cloud.composite.structure.sync.enabled", defaultValue = "true") boolean featureEnabled,
             @ConfigProperty(name = "cloud.composite.structure.sync.check-interval", defaultValue = "300000") long checkIntervalMs,
             ConsulLongPoller consulLongPoller,
-            ConfigMapClient configMapClient) {
+            ConfigMapClient configMapClient,
+            ReferenceGrantClient referenceGrantClient,
+            ReferenceGrantPublisher referenceGrantPublisher) {
         this.consulLongPoller = consulLongPoller;
         this.configMapClient = configMapClient;
+        this.referenceGrantClient = referenceGrantClient;
+        this.referenceGrantPublisher = referenceGrantPublisher;
         this.namespace = namespace;
         this.featureEnabled = featureEnabled;
         this.checkIntervalMs = checkIntervalMs;
@@ -90,9 +97,12 @@ public class CompositeStructureWatcher {
 
     private void ensureWatchState(String compositeId) {
         try {
-            boolean shouldManage = configMapClient.shouldBeManagedByCoreOperator(TopologyConfigMap.NAME, namespace);
-            log.debug("Should core-operator manage '{}': {}", TopologyConfigMap.NAME, shouldManage);
-            if (shouldManage) {
+            boolean manageTopology = configMapClient.shouldBeManagedByCoreOperator(TopologyConfigMap.NAME, namespace);
+            boolean manageReferenceGrant = referenceGrantPublisher.isActive()
+                    && referenceGrantClient.shouldBeManagedByCoreOperator(namespace);
+            log.debug("Should core-operator manage '{}': {}, '{}': {}", TopologyConfigMap.NAME, manageTopology,
+                    ReferenceGrantClient.NAME, manageReferenceGrant);
+            if (manageTopology || manageReferenceGrant) {
                 startLongPoll(compositeId);
             } else {
                 stopLongPoll();

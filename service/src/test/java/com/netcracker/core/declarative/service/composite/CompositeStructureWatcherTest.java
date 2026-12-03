@@ -2,6 +2,7 @@ package com.netcracker.core.declarative.service.composite;
 
 import com.netcracker.cloud.quarkus.consul.client.model.GetValue;
 import com.netcracker.core.declarative.client.k8s.ConfigMapClient;
+import com.netcracker.core.declarative.client.k8s.ReferenceGrantClient;
 import com.netcracker.core.declarative.service.composite.consul.CompositeStructureUpdateEvent;
 import com.netcracker.core.declarative.service.composite.consul.longpoll.ConsulLongPoller;
 import com.netcracker.core.declarative.service.composite.consul.longpoll.ConsulUpdateEventFactory;
@@ -36,6 +37,8 @@ class CompositeStructureWatcherTest {
 
     private ConsulLongPoller consulLongPoller;
     private ConfigMapClient configMapClient;
+    private ReferenceGrantClient referenceGrantClient;
+    private ReferenceGrantPublisher referenceGrantPublisher;
     private LongPollSession longPollSession;
 
     private CompositeStructureWatcher watcher;
@@ -44,11 +47,14 @@ class CompositeStructureWatcherTest {
     void setUp() {
         consulLongPoller = mock(ConsulLongPoller.class);
         configMapClient = mock(ConfigMapClient.class);
+        referenceGrantClient = mock(ReferenceGrantClient.class);
+        referenceGrantPublisher = mock(ReferenceGrantPublisher.class);
         longPollSession = createMockLongPollSession();
 
         when(consulLongPoller.startWatch(eq(COMPOSITE_STRUCTURE_KEY), any())).thenReturn(longPollSession);
 
-        watcher = new CompositeStructureWatcher(NAMESPACE, true, TEST_CHECK_INTERVAL_MS, consulLongPoller, configMapClient);
+        watcher = new CompositeStructureWatcher(NAMESPACE, true, TEST_CHECK_INTERVAL_MS, consulLongPoller, configMapClient,
+                referenceGrantClient, referenceGrantPublisher);
     }
 
     @AfterEach
@@ -132,11 +138,65 @@ class CompositeStructureWatcherTest {
         verify(consulLongPoller, never()).startWatch(any(), any());
     }
 
+    // === ReferenceGrant ownership tests ===
+
+    @Test
+    void shouldStartLongPollWhenOnlyReferenceGrantIsManaged() {
+        when(configMapClient.shouldBeManagedByCoreOperator(NAME, NAMESPACE)).thenReturn(false);
+        when(referenceGrantPublisher.isActive()).thenReturn(true);
+        when(referenceGrantClient.shouldBeManagedByCoreOperator(NAMESPACE)).thenReturn(true);
+
+        watcher.start(COMPOSITE_ID);
+
+        await().untilAsserted(() ->
+                verify(consulLongPoller).startWatch(eq(COMPOSITE_STRUCTURE_KEY), any()));
+    }
+
+    @Test
+    void shouldNotStartLongPollWhenNeitherIsManaged() {
+        when(configMapClient.shouldBeManagedByCoreOperator(NAME, NAMESPACE)).thenReturn(false);
+        when(referenceGrantPublisher.isActive()).thenReturn(true);
+        when(referenceGrantClient.shouldBeManagedByCoreOperator(NAMESPACE)).thenReturn(false);
+
+        watcher.start(COMPOSITE_ID);
+
+        await().untilAsserted(() ->
+                verify(referenceGrantClient, atLeast(1)).shouldBeManagedByCoreOperator(NAMESPACE));
+        verify(consulLongPoller, never()).startWatch(any(), any());
+    }
+
+    @Test
+    void shouldNotCheckReferenceGrantOwnershipWhenPublisherInactive() {
+        when(configMapClient.shouldBeManagedByCoreOperator(NAME, NAMESPACE)).thenReturn(false);
+        when(referenceGrantPublisher.isActive()).thenReturn(false);
+
+        watcher.start(COMPOSITE_ID);
+
+        await().untilAsserted(() ->
+                verify(configMapClient, atLeast(1)).shouldBeManagedByCoreOperator(NAME, NAMESPACE));
+        verify(referenceGrantClient, never()).shouldBeManagedByCoreOperator(any());
+        verify(consulLongPoller, never()).startWatch(any(), any());
+    }
+
+    @Test
+    void shouldStopLongPollWhenReferenceGrantOwnershipLostAndTopologyNotManaged() {
+        when(configMapClient.shouldBeManagedByCoreOperator(NAME, NAMESPACE)).thenReturn(false);
+        when(referenceGrantPublisher.isActive()).thenReturn(true);
+        when(referenceGrantClient.shouldBeManagedByCoreOperator(NAMESPACE))
+                .thenReturn(true)
+                .thenReturn(false);
+
+        watcher.start(COMPOSITE_ID);
+
+        await().untilAsserted(() -> verify(longPollSession).cancel());
+    }
+
     // === Feature flag tests ===
 
     @Test
     void shouldNotCheckOwnershipWhenFeatureDisabled() {
-        watcher = new CompositeStructureWatcher(NAMESPACE, false, TEST_CHECK_INTERVAL_MS, consulLongPoller, configMapClient);
+        watcher = new CompositeStructureWatcher(NAMESPACE, false, TEST_CHECK_INTERVAL_MS, consulLongPoller, configMapClient,
+                referenceGrantClient, referenceGrantPublisher);
 
         watcher.start(COMPOSITE_ID);
 

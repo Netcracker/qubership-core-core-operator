@@ -14,7 +14,8 @@ import lombok.extern.slf4j.Slf4j;
 
 /**
  * Handles {@link CompositeStructureUpdateEvent} by transforming Consul data into a
- * {@link CompositeStructure} and publishing it to the {@code topology} ConfigMap.
+ * {@link CompositeStructure} and publishing it to the {@code topology} ConfigMap
+ * and to the baseline {@code ReferenceGrant}.
  */
 @ApplicationScoped
 @Slf4j
@@ -23,14 +24,17 @@ public class CompositeStructureChangeListener {
     private final CompositeStructureTransformer compositeStructureTransformer;
     private final CompositeCRHolder compositeCRHolder;
     private final TopologyConfigMapPublisher topologyConfigMapPublisher;
+    private final ReferenceGrantPublisher referenceGrantPublisher;
 
     @Inject
     public CompositeStructureChangeListener(CompositeStructureTransformer compositeStructureTransformer,
                                             CompositeCRHolder compositeCRHolder,
-                                            TopologyConfigMapPublisher topologyConfigMapPublisher) {
+                                            TopologyConfigMapPublisher topologyConfigMapPublisher,
+                                            ReferenceGrantPublisher referenceGrantPublisher) {
         this.compositeStructureTransformer = compositeStructureTransformer;
         this.compositeCRHolder = compositeCRHolder;
         this.topologyConfigMapPublisher = topologyConfigMapPublisher;
+        this.referenceGrantPublisher = referenceGrantPublisher;
     }
 
     void onStructureUpdated(@Observes CompositeStructureUpdateEvent event) {
@@ -48,6 +52,13 @@ public class CompositeStructureChangeListener {
             topologyConfigMapPublisher.publish(structure, composite)
                     .exceptionally(ex -> {
                         log.error("Failed to publish ConfigMap '{}' after all retries", NAME, ex);
+                        return null;
+                    });
+
+            // independent of the topology ConfigMap: a failure of one must not block the other
+            referenceGrantPublisher.publish(structure)
+                    .exceptionally(ex -> {
+                        log.error("Failed to publish ReferenceGrant after all retries", ex);
                         return null;
                     });
         } catch (Exception e) {
