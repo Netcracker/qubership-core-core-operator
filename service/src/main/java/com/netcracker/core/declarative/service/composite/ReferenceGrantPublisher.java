@@ -12,9 +12,9 @@ import lombok.extern.slf4j.Slf4j;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 
@@ -27,17 +27,20 @@ import java.util.concurrent.CompletionStage;
  * baseline) removes its own grant, if it owns one; this also cleans up the origin when a controller appears.
  * <p>
  * Active only for Istio service mesh and only when this namespace is a baseline namespace.
+ * <p>
+ * Writes go through a latest-wins {@link SerialWriteQueue}: one write in flight, at most one pending, and every attempt
+ * applies the newest state, so a write that is backing off can never restore an older allowlist or delete a newer grant.
  */
 @ApplicationScoped
 @Slf4j
 public class ReferenceGrantPublisher {
     static final String ISTIO = "Istio";
 
-    private final K8sResourceWriter writer;
     private final ReferenceGrantClient referenceGrantClient;
     private final CompositeCRHolder compositeCRHolder;
     private final String meshType;
     private final String namespace;
+    private final SerialWriteQueue<Set<String>> writes;
 
     @Inject
     public ReferenceGrantPublisher(K8sResourceWriter writer,
@@ -45,18 +48,19 @@ public class ReferenceGrantPublisher {
                                    CompositeCRHolder compositeCRHolder,
                                    @ConfigProperty(name = "service.mesh.type", defaultValue = "Core") String meshType,
                                    @ConfigProperty(name = "cloud.microservice.namespace") String namespace) {
-        this.writer = writer;
         this.referenceGrantClient = referenceGrantClient;
         this.compositeCRHolder = compositeCRHolder;
         this.meshType = meshType;
         this.namespace = namespace;
+        this.writes = SerialWriteQueue.latestWins(writer, "ReferenceGrant '" + ReferenceGrantClient.NAME + "'",
+                fromNamespaces -> referenceGrantClient.apply(namespace, fromNamespaces));
     }
 
     /**
-     * @return {@code true} if the ReferenceGrant must be managed: Istio mesh and this is the baseline namespace
+     * @return {@code true} if the ReferenceGrant must be managed: Istio mesh and the current Composite CR is a baseline
      */
     public boolean isActive() {
-        if (!ISTIO.equalsIgnoreCase(meshType)) {
+        if (!isIstio()) {
             return false;
         }
         Composite composite = compositeCRHolder.get();
@@ -64,33 +68,40 @@ public class ReferenceGrantPublisher {
     }
 
     /**
-     * Writes the ReferenceGrant for the satellites of {@code structure} if this namespace is the one that
-     * holds it, otherwise removes an owned grant from this namespace. Does nothing when inactive.
+     * Records the desired state for {@code structure} and schedules a write: the grant for the satellites if this
+     * namespace is the one that holds it, otherwise the removal of an owned grant from this namespace.
+     * Does nothing when inactive.
      *
-     * @return a future that completes when the grant is written or removed, or fails after all retries
+     * @param composite the Composite CR of this namespace; the same snapshot the topology ConfigMap is published with
+     * @return a future that completes when this write (or a later one that superseded it) is done, or fails after all retries
      */
-    public CompletionStage<Void> publish(CompositeStructure structure) {
-        if (!isActive()) {
+    public CompletionStage<Void> publish(CompositeStructure structure, Composite composite) {
+        if (!isIstio()) {
             return CompletableFuture.completedFuture(null);
         }
-        String grantNamespace = resolveGrantNamespace(structure);
-        if (!namespace.equals(grantNamespace)) {
-            log.info("ReferenceGrant '{}' belongs to namespace '{}', removing it from '{}' if owned",
-                    ReferenceGrantClient.NAME, grantNamespace, namespace);
-            return writer.submit("removal of ReferenceGrant '" + ReferenceGrantClient.NAME + "'",
-                    () -> referenceGrantClient.remove(namespace));
+        CompositeSpec spec = BaseCompositeReconciler.fromResource(composite);
+        if (!spec.isBaseline()) {
+            return CompletableFuture.completedFuture(null);
         }
-        Set<String> fromNamespaces = satelliteNamespaces(structure);
-        log.info("Publishing ReferenceGrant '{}' for satellite namespaces: {}", ReferenceGrantClient.NAME, fromNamespaces);
-        return writer.submit("ReferenceGrant '" + ReferenceGrantClient.NAME + "'",
-                () -> referenceGrantClient.apply(namespace, fromNamespaces));
+
+        // a namespace that does not hold the grant allows nobody, which removes an owned grant
+        Set<String> fromNamespaces = namespace.equals(resolveGrantNamespace(structure, spec))
+                ? satelliteNamespaces(structure)
+                : Set.of();
+        log.info("Publishing ReferenceGrant '{}' for source namespaces: {}", ReferenceGrantClient.NAME, fromNamespaces);
+
+        return writes.submit(fromNamespaces);
+    }
+
+    private boolean isIstio() {
+        return ISTIO.equalsIgnoreCase(meshType);
     }
 
     /**
      * Baseline controller namespace if present, otherwise baseline origin namespace. Taken from the baseline of
      * {@code structure}, falling back to the Composite CR of this (baseline) namespace.
      */
-    private String resolveGrantNamespace(CompositeStructure structure) {
+    private static String resolveGrantNamespace(CompositeStructure structure, CompositeSpec spec) {
         CompositeStructure.NamespaceRoles baseline = structure == null ? null : structure.baseline();
         if (baseline != null) {
             if (isNotBlank(baseline.controller())) {
@@ -100,32 +111,32 @@ public class ReferenceGrantPublisher {
                 return baseline.origin();
             }
         }
-        CompositeSpec spec = BaseCompositeReconciler.fromResource(compositeCRHolder.get());
         return isNotBlank(spec.getControllerNamespace()) ? spec.getControllerNamespace() : spec.getOriginNamespace();
-    }
-
-    private static boolean isNotBlank(String value) {
-        return value != null && !value.isBlank();
     }
 
     /**
      * Origin and peer namespaces of all satellites; controller namespaces are not included.
+     * The grant client keeps the result ordered.
      */
     static Set<String> satelliteNamespaces(CompositeStructure structure) {
         List<CompositeStructure.NamespaceRoles> satellites =
                 structure == null || structure.satellites() == null ? Collections.emptyList() : structure.satellites();
-        Set<String> result = new TreeSet<>();
+        Set<String> result = new HashSet<>();
         for (CompositeStructure.NamespaceRoles satellite : satellites) {
             if (satellite == null) {
                 continue;
             }
-            if (satellite.origin() != null && !satellite.origin().isBlank()) {
+            if (isNotBlank(satellite.origin())) {
                 result.add(satellite.origin());
             }
-            if (satellite.peer() != null && !satellite.peer().isBlank()) {
+            if (isNotBlank(satellite.peer())) {
                 result.add(satellite.peer());
             }
         }
         return result;
+    }
+
+    private static boolean isNotBlank(String value) {
+        return value != null && !value.isBlank();
     }
 }

@@ -127,15 +127,31 @@ class CompositeStructureWatcherTest {
     }
 
     @Test
-    void shouldNotFailOnConfigMapClientException() {
+    void shouldNotStartLongPollWhenTopologyLookupFailsInCoreMode() {
+        // initially stopped watcher: a failed check is no evidence of ownership, and Core mode has no grant to fall back on
         when(configMapClient.shouldBeManagedByCoreOperator(NAME, NAMESPACE))
                 .thenThrow(new RuntimeException("API error"));
 
         watcher.start(COMPOSITE_ID);
 
         await().untilAsserted(() ->
-                verify(configMapClient, atLeast(1)).shouldBeManagedByCoreOperator(NAME, NAMESPACE));
+                verify(configMapClient, atLeast(2)).shouldBeManagedByCoreOperator(NAME, NAMESPACE));
         verify(consulLongPoller, never()).startWatch(any(), any());
+    }
+
+    @Test
+    void shouldKeepRunningLongPollWhenTopologyLookupFailsInCoreMode() {
+        // already running watcher: neither started again nor stopped
+        when(configMapClient.shouldBeManagedByCoreOperator(NAME, NAMESPACE))
+                .thenReturn(true)
+                .thenThrow(new RuntimeException("API error"));
+
+        watcher.start(COMPOSITE_ID);
+
+        await().untilAsserted(() ->
+                verify(configMapClient, atLeast(3)).shouldBeManagedByCoreOperator(NAME, NAMESPACE));
+        verify(consulLongPoller, times(1)).startWatch(any(), any());
+        verify(longPollSession, never()).cancel();
     }
 
     // === ReferenceGrant ownership tests ===
@@ -185,6 +201,86 @@ class CompositeStructureWatcherTest {
         when(referenceGrantClient.shouldBeManagedByCoreOperator(NAMESPACE))
                 .thenReturn(true)
                 .thenReturn(false);
+
+        watcher.start(COMPOSITE_ID);
+
+        await().untilAsserted(() -> verify(longPollSession).cancel());
+    }
+
+    // === failing ownership lookups ===
+
+    @Test
+    void shouldNotReadReferenceGrantWhenTopologyIsManaged() {
+        when(configMapClient.shouldBeManagedByCoreOperator(NAME, NAMESPACE)).thenReturn(true);
+        when(referenceGrantPublisher.isActive()).thenReturn(true);
+        when(referenceGrantClient.shouldBeManagedByCoreOperator(NAMESPACE)).thenThrow(new RuntimeException("403 forbidden"));
+
+        watcher.start(COMPOSITE_ID);
+
+        await().untilAsserted(() ->
+                verify(consulLongPoller).startWatch(eq(COMPOSITE_STRUCTURE_KEY), any()));
+        verify(referenceGrantClient, never()).shouldBeManagedByCoreOperator(any());
+    }
+
+    @Test
+    void shouldStartLongPollWhenTopologyLookupFailsAndReferenceGrantIsManaged() {
+        when(configMapClient.shouldBeManagedByCoreOperator(NAME, NAMESPACE)).thenThrow(new RuntimeException("API error"));
+        when(referenceGrantPublisher.isActive()).thenReturn(true);
+        when(referenceGrantClient.shouldBeManagedByCoreOperator(NAMESPACE)).thenReturn(true);
+
+        watcher.start(COMPOSITE_ID);
+
+        await().untilAsserted(() ->
+                verify(consulLongPoller).startWatch(eq(COMPOSITE_STRUCTURE_KEY), any()));
+    }
+
+    @Test
+    void shouldKeepLongPollWhenTopologyIsNotManagedAndReferenceGrantLookupFails() {
+        when(configMapClient.shouldBeManagedByCoreOperator(NAME, NAMESPACE))
+                .thenReturn(true)
+                .thenReturn(false);
+        when(referenceGrantPublisher.isActive()).thenReturn(true);
+        when(referenceGrantClient.shouldBeManagedByCoreOperator(NAMESPACE)).thenThrow(new RuntimeException("403 forbidden"));
+
+        watcher.start(COMPOSITE_ID);
+
+        await().untilAsserted(() -> verify(referenceGrantClient, atLeast(2)).shouldBeManagedByCoreOperator(NAMESPACE));
+        verify(longPollSession, never()).cancel();
+    }
+
+    @Test
+    void shouldKeepLongPollWhenTopologyLookupFailsAndReferenceGrantIsNotManaged() {
+        when(configMapClient.shouldBeManagedByCoreOperator(NAME, NAMESPACE))
+                .thenReturn(true)
+                .thenThrow(new RuntimeException("API error"));
+        when(referenceGrantPublisher.isActive()).thenReturn(true);
+        when(referenceGrantClient.shouldBeManagedByCoreOperator(NAMESPACE)).thenReturn(false);
+
+        watcher.start(COMPOSITE_ID);
+
+        await().untilAsserted(() -> verify(referenceGrantClient, atLeast(2)).shouldBeManagedByCoreOperator(NAMESPACE));
+        verify(longPollSession, never()).cancel();
+    }
+
+    @Test
+    void shouldNotStartLongPollWhenTopologyLookupFailsAndReferenceGrantIsNotManaged() {
+        when(configMapClient.shouldBeManagedByCoreOperator(NAME, NAMESPACE)).thenThrow(new RuntimeException("API error"));
+        when(referenceGrantPublisher.isActive()).thenReturn(true);
+        when(referenceGrantClient.shouldBeManagedByCoreOperator(NAMESPACE)).thenReturn(false);
+
+        watcher.start(COMPOSITE_ID);
+
+        await().untilAsserted(() -> verify(referenceGrantClient, atLeast(2)).shouldBeManagedByCoreOperator(NAMESPACE));
+        verify(consulLongPoller, never()).startWatch(any(), any());
+    }
+
+    @Test
+    void shouldStopLongPollOnlyWhenEveryCheckSucceededAndNothingIsManaged() {
+        when(configMapClient.shouldBeManagedByCoreOperator(NAME, NAMESPACE))
+                .thenReturn(true)
+                .thenReturn(false);
+        when(referenceGrantPublisher.isActive()).thenReturn(true);
+        when(referenceGrantClient.shouldBeManagedByCoreOperator(NAMESPACE)).thenReturn(false);
 
         watcher.start(COMPOSITE_ID);
 

@@ -12,6 +12,9 @@ import jakarta.enterprise.event.Observes;
 import jakarta.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 
+import java.util.concurrent.CompletionStage;
+import java.util.function.Supplier;
+
 /**
  * Handles {@link CompositeStructureUpdateEvent} by transforming Consul data into a
  * {@link CompositeStructure} and publishing it to the {@code topology} ConfigMap
@@ -49,20 +52,23 @@ public class CompositeStructureChangeListener {
                 return;
             }
 
-            topologyConfigMapPublisher.publish(structure, composite)
-                    .exceptionally(ex -> {
-                        log.error("Failed to publish ConfigMap '{}' after all retries", NAME, ex);
-                        return null;
-                    });
-
-            // independent of the topology ConfigMap: a failure of one must not block the other
-            referenceGrantPublisher.publish(structure)
-                    .exceptionally(ex -> {
-                        log.error("Failed to publish ReferenceGrant after all retries", ex);
-                        return null;
-                    });
+            // the two publications are independent: a failure of one, including a synchronous one,
+            // must not skip the other
+            publishSafely("ConfigMap '" + NAME + "'", () -> topologyConfigMapPublisher.publish(structure, composite));
+            publishSafely("ReferenceGrant", () -> referenceGrantPublisher.publish(structure, composite));
         } catch (Exception e) {
             log.error("Failed to process composite structure update from Consul", e);
+        }
+    }
+
+    private static void publishSafely(String what, Supplier<CompletionStage<Void>> publication) {
+        try {
+            publication.get().exceptionally(ex -> {
+                log.error("Failed to publish {} after all retries", what, ex);
+                return null;
+            });
+        } catch (Exception e) {
+            log.error("Failed to publish {}", what, e);
         }
     }
 }

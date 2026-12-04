@@ -21,15 +21,16 @@ import static com.netcracker.core.declarative.service.composite.TopologyConfigMa
  * Writes the {@value TopologyConfigMap#NAME} ConfigMap from a {@link CompositeStructure}.
  * <p>
  * Stamps the resolved cloud provider onto the structure, serializes the payload, and persists it
- * via {@link K8sResourceWriter}.
+ * via an in-order {@link SerialWriteQueue}: writes are serialized, so a retrying older write can never put an older
+ * topology back, and every caller's future completes when its own snapshot was written.
  */
 @ApplicationScoped
 @Slf4j
 public class TopologyConfigMapPublisher {
 
-    private final K8sResourceWriter writer;
     private final ConfigMapClient configMapClient;
     private final String namespace;
+    private final SerialWriteQueue<Snapshot> writes;
     private final ObjectMapper objectMapper;
     private final CloudProviderResolver cloudProviderResolver;
 
@@ -39,11 +40,11 @@ public class TopologyConfigMapPublisher {
                                       @ConfigProperty(name = "cloud.microservice.namespace") String namespace,
                                       ObjectMapper objectMapper,
                                       CloudProviderResolver cloudProviderResolver) {
-        this.writer = writer;
         this.configMapClient = configMapClient;
         this.namespace = namespace;
         this.objectMapper = objectMapper;
         this.cloudProviderResolver = cloudProviderResolver;
+        this.writes = SerialWriteQueue.inOrder(writer, "ConfigMap '" + NAME + "'", this::write);
     }
 
     /**
@@ -68,8 +69,15 @@ public class TopologyConfigMapPublisher {
         }
 
         Map<String, String> data = Map.of(DATA_KEY, json);
-        return writer.submit("ConfigMap '" + NAME + "'",
-                        () -> configMapClient.createOrUpdate(NAME, namespace, data, owner))
+        return writes.submit(new Snapshot(data, owner))
                 .thenRun(() -> log.info("Successfully published ConfigMap '{}'", NAME));
+    }
+
+    private void write(Snapshot snapshot) {
+        configMapClient.createOrUpdate(NAME, namespace, snapshot.data(), snapshot.owner());
+    }
+
+    /** Desired content of the ConfigMap and the Composite CR that owns it. */
+    private record Snapshot(Map<String, String> data, Composite owner) {
     }
 }

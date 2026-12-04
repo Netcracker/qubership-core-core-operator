@@ -4,7 +4,6 @@ import io.fabric8.kubernetes.api.model.HasMetadata;
 import io.fabric8.kubernetes.api.model.ObjectMeta;
 import io.fabric8.kubernetes.api.model.OwnerReference;
 import io.fabric8.kubernetes.api.model.OwnerReferenceBuilder;
-import io.fabric8.kubernetes.client.KubernetesClientException;
 import io.fabric8.kubernetes.client.dsl.NonNamespaceOperation;
 import io.fabric8.kubernetes.client.dsl.Resource;
 import lombok.extern.slf4j.Slf4j;
@@ -17,6 +16,9 @@ import java.util.Optional;
 
 /**
  * Base client for Kubernetes resources owned by core-operator and written via server-side apply.
+ * <p>
+ * Failures of Kubernetes calls are rethrown unchanged, so callers retry them; subclasses that need a different
+ * policy classify their whole operation themselves.
  * <p>
  * Ownership is determined by the {@code app.kubernetes.io/managed-by} label: a resource is owned by
  * core-operator when it does not exist or the label equals {@code core-operator}. A resource without the
@@ -43,6 +45,20 @@ public abstract class OwnedResourceClient<T extends HasMetadata> {
      */
     protected boolean adoptUnlabeled() {
         return true;
+    }
+
+    /**
+     * Writes {@code desired}, whose labels, {@code resourceVersion} and owner reference are already set.
+     * Server-side apply by default; subclasses may override it, for example to create only when
+     * {@code exists} is {@code false}.
+     *
+     * @param exists whether the resource existed when its ownership was checked
+     */
+    protected void write(String namespace, T desired, boolean exists) {
+        operation(namespace)
+                .resource(desired)
+                .fieldManager(MANAGED_BY_CORE_OPERATOR)
+                .serverSideApply();
     }
 
     /**
@@ -76,32 +92,7 @@ public abstract class OwnedResourceClient<T extends HasMetadata> {
             meta.setOwnerReferences(List.of(controllerReference(owner)));
         }
 
-        execute(() -> {
-            operation(namespace)
-                    .resource(desired)
-                    .fieldManager(MANAGED_BY_CORE_OPERATOR)
-                    .serverSideApply();
-        });
-    }
-
-    /**
-     * Deletes the resource if it exists and is owned by core-operator.
-     */
-    public void deleteIfOwned(String name, String namespace) {
-        Objects.requireNonNull(name, "name");
-        Objects.requireNonNull(namespace, "namespace");
-
-        T existing = get(name, namespace);
-        if (existing == null) {
-            log.debug("Resource '{}' in namespace '{}' does not exist, nothing to delete", name, namespace);
-            return;
-        }
-        if (!shouldBeManagedByCoreOperator(existing)) {
-            log.info("{} '{}' in namespace '{}' is not managed by '{}'. Skipping delete.",
-                    existing.getKind(), name, namespace, MANAGED_BY_CORE_OPERATOR);
-            return;
-        }
-        execute(() -> operation(namespace).withName(name).delete());
+        write(namespace, desired, existing != null);
     }
 
     /**
@@ -126,7 +117,7 @@ public abstract class OwnedResourceClient<T extends HasMetadata> {
                 .orElseGet(this::adoptUnlabeled);
     }
 
-    private T get(String name, String namespace) {
+    protected final T get(String name, String namespace) {
         return operation(namespace).withName(name).get();
     }
 
@@ -154,22 +145,5 @@ public abstract class OwnedResourceClient<T extends HasMetadata> {
                 .withController(true)
                 .withBlockOwnerDeletion(false)
                 .build();
-    }
-
-    /**
-     * Runs a Kubernetes call. A 4xx response (except 408, 409, 429) is mapped to
-     * {@link NonRetryableK8sException}; 409 is the optimistic-locking conflict and 5xx / IO failures
-     * are transient, so those are rethrown unchanged and are expected to be retried by the caller.
-     */
-    private static void execute(Runnable call) {
-        try {
-            call.run();
-        } catch (KubernetesClientException e) {
-            int code = e.getCode();
-            if (code >= 400 && code < 500 && code != 408 && code != 409 && code != 429) {
-                throw new NonRetryableK8sException("Kubernetes API rejected the request with status " + code, e);
-            }
-            throw e;
-        }
     }
 }

@@ -193,7 +193,7 @@ The ownership check mechanism allows **dynamic handover of ConfigMap management*
 
 - **Long-Polling**: Efficient change detection using Consul blocking queries (no constant polling overhead)
 - **Ownership Management**: Prevents conflicts in multi-operator environments; allows controlled handover
-- **Fault Tolerance**: Exponential backoff retry (3s → 30s max, up to 10 attempts) on K8s API failures
+- **Fault Tolerance**: Exponential backoff retry (3s → 30s max, up to 10 retries after the first attempt) on K8s API failures
 - **Event-Driven**: CDI events decouple components
 
 ### Component Flow
@@ -367,6 +367,12 @@ the `topology` ConfigMap:
 - Labels: `app.kubernetes.io/name`, `part-of`, `managed-by`, `managed-by-operator`, `processed-by-operator`.
   There is no sessionId label, the same as for `topology`.
 - With no satellites there is nothing to grant. `spec.from` must not be empty, so the grant is deleted instead.
+  A namespace that does not hold the grant applies the same empty set, so "not the holder" and "holder without
+  satellites" are one code path.
+- Gateway API allows at most **16** entries in `spec.from`. With more than 16 distinct satellite origin and peer
+  namespaces the grant update fails *before* any Kubernetes call, is not retried, and the grant is left unchanged: the
+  list is never truncated or split across grants. It logs at `ERROR`, for example:
+  `Cannot update ReferenceGrant baseline/composite-fallback-routes: 17 source namespaces exceed the Gateway API limit of 16; grant left unchanged.`
 
 ### Where the grant exists
 The grant exists in **exactly one** baseline namespace:
@@ -394,6 +400,7 @@ or that roles changed, from the structure update, and then they have to remove t
 
 ```
 poll = ownsTopologyConfigMap  ||  (referenceGrantPublisher.isActive() && ownsReferenceGrant)
+       (a failed check counts as neither "owned" nor "not owned", see below)
 ```
 
 - `isActive()`: `SERVICE_MESH_TYPE=Istio` and the Composite CR of this namespace is a baseline. Satellites never poll
@@ -403,7 +410,14 @@ poll = ownsTopologyConfigMap  ||  (referenceGrantPublisher.isActive() && ownsRef
   owning it and keeps polling.
 - The long-poll stops only when **both** conditions are false: another owner took the grant and core-operator no
   longer owns `topology`. The next periodic check starts it again if ownership comes back.
-- If core-operator owns `topology`, the long-poll runs regardless of the mesh type and the grant, as before.
+- The checks are evaluated in order and are independent of each other's failures:
+  - `topology` is checked first. If it is owned, the long-poll starts (or keeps running) **without reading the
+    ReferenceGrant at all**, so a failing grant lookup (for example missing RBAC) can never block topology sync.
+  - A lookup that *fails* is not evidence that nothing is owned. A confirmed owner still starts (or keeps) the
+    long-poll. The long-poll is stopped only when every check that applies succeeded and none of the resources is
+    ours; if nothing is confirmed as owned and a check failed, the watch is left as it is, neither started nor
+    stopped. So a topology lookup error never starts polling by itself, for example in `Core` mode where the
+    ReferenceGrant does not apply.
 
 ### Ownership
 Ownership uses the same mechanism as for `topology` (`OwnedResourceClient`), with one difference:
@@ -417,18 +431,53 @@ Ownership uses the same mechanism as for `topology` (`OwnedResourceClient`), wit
 
 Ownership is checked in two places:
 1. Periodically by the watcher, to decide whether to long-poll (see above).
-2. Before each write or delete, which re-reads the grant. The write sends the read `resourceVersion` for optimistic
-   locking. If something else changes the grant in between, Kubernetes answers 409, the retry re-reads it and
-   re-checks ownership.
+2. Before each write or delete, which re-reads the grant. The ownership check and the write are made atomic by
+   Kubernetes preconditions, so a grant that changes in between is never overwritten or deleted by mistake. If
+   something else changes the grant meanwhile, Kubernetes answers 409, the retry re-reads it and re-checks ownership:
+   - **Update of an existing owned grant:** server-side apply with the read `resourceVersion`.
+   - **Grant absent:** *create-only*. If someone creates it concurrently, Kubernetes answers 409 (already exists); the
+     retry then sees a grant without the label and leaves it alone, so an unlabeled grant can't be adopted by a race.
+   - **Delete:** sent with the observed `resourceVersion` as a precondition. A grant that was relabeled or replaced
+     after the check is not deleted. A grant that is already gone is not an error (fabric8 returns an empty result
+     for a 404).
+
+The `topology` ConfigMap keeps its original behaviour: it is always written with server-side apply (adoption of an
+unlabeled ConfigMap is unchanged).
 
 ### Write behaviour
-- Writes run asynchronously in `K8sResourceWriter` with exponential backoff, up to 10 attempts or 5 minutes.
-- A 4xx response other than 408/409/429 aborts retrying (`NonRetryableK8sException`). 409, 5xx and I/O errors are retried.
+- Writes run asynchronously in `K8sResourceWriter` with exponential backoff, up to 10 retries after the first attempt, within 5 minutes. Every submitted write gets its own
+  budget.
+- **Failure classification (grant only).** `ReferenceGrantClient` classifies a whole operation once, the initial read
+  included: a 4xx response other than 408/409/429 aborts retrying (`NonRetryableK8sException`), whether it came from the
+  read, the create, the apply or the delete. 408, 409, 429, 5xx and I/O errors are retried. The `topology` ConfigMap is
+  not affected: every failure of its operations is retried, as before.
+- **Ordering.** Writes of one resource go through a `SerialWriteQueue`, so a write that is backing off can never finish
+  after, and override, a newer one. A failed write does not block later ones. The two resources use different modes:
+  - `topology` ConfigMap, **in order**: every submission is written, in order, with its own payload and owner, and its
+    future completes when *that* payload was written. This matters because `BaseCompositeReconciler` waits for its
+    snapshot before it updates Consul; it must not report success for a snapshot that a later submission replaced.
+  - ReferenceGrant, **latest wins**: one write in flight and at most one pending. A pending state is replaced by a newer
+    one and the submissions share its completion, so a burst of Consul events costs at most two writes, however many
+    events arrive. Every attempt applies the newest state, so a retry can never restore an older allowlist or delete a
+    newer grant.
+  - **Trade-off of the in-order topology queue.** It is unbounded and each entry has its own retry budget. In normal
+    operation every write takes milliseconds and the queue is empty. The watch also republishes on every poll return,
+    not only when the composite changes, so during a sustained ConfigMap outage the queue grows by about one entry per
+    poll cycle, and a Composite reconcile waits behind them (it is retrying anyway while the outage lasts). After the
+    outage the queue drains quickly. This was chosen over submitting directly, which would never wait but could leave
+    an older topology in the ConfigMap until the next poll.
 - The grant has no status, so nothing is tracked after a successful apply.
-- The publishers for `topology` and for the grant are independent: a failure of one does not block the other.
+- The publishers for `topology` and for the grant are independent, also against synchronous failures such as a
+  serialization error before a future is returned: each is isolated in the listener, so one can't skip the other.
 - The grant has no owner reference, so it survives a re-create of the Composite CR.
 - Publishing happens from the Consul update only. `BaseCompositeReconciler` doesn't publish it, because the structure
   derived from a baseline CR has no satellites.
+
+### Known limitation: replicas
+Each replica polls Consul on its own and does not have to see every intermediate change. If replica B sees the last
+satellite removed before replica A, B can delete the grant and A can recreate it from its older snapshot, until A
+catches up and deletes it again. With a stable topology and healthy polling the replicas converge. There is no
+cross-replica coordination (for example leader election); ordering is guaranteed within one replica only.
 
 ### Deployment
 - `SERVICE_MESH_TYPE` (`Core` or `Istio`, default `Core`) is passed to the operator through the deployment env.

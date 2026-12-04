@@ -6,14 +6,20 @@ import io.fabric8.kubernetes.client.KubernetesClient;
 import io.fabric8.kubernetes.client.KubernetesClientException;
 import io.fabric8.kubernetes.client.dsl.MixedOperation;
 import io.fabric8.kubernetes.client.dsl.NonNamespaceOperation;
+import io.fabric8.kubernetes.client.dsl.ReplaceDeletable;
 import io.fabric8.kubernetes.client.dsl.Resource;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -21,17 +27,19 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class ReferenceGrantClientTest {
 
     private static final String NAMESPACE = "baseline-ns";
+    private static final String MANAGED_BY = "app.kubernetes.io/managed-by";
 
     private KubernetesClient client;
-    private NonNamespaceOperation<ReferenceGrant, ?, Resource<ReferenceGrant>> namespaced;
     private Resource<ReferenceGrant> named;
     private Resource<ReferenceGrant> applyResource;
-    private final AtomicReference<ReferenceGrant> applied = new AtomicReference<>();
+    private ReplaceDeletable<ReferenceGrant> lockedForDelete;
+    private final AtomicReference<ReferenceGrant> written = new AtomicReference<>();
     private ReferenceGrantClient grantClient;
 
     @BeforeEach
@@ -39,29 +47,49 @@ class ReferenceGrantClientTest {
     void setUp() {
         client = mock(KubernetesClient.class);
         MixedOperation mixed = mock(MixedOperation.class);
-        namespaced = mock(NonNamespaceOperation.class);
+        NonNamespaceOperation namespaced = mock(NonNamespaceOperation.class);
         named = mock(Resource.class);
         applyResource = mock(Resource.class);
+        lockedForDelete = mock(ReplaceDeletable.class);
 
         when(client.resources(ReferenceGrant.class)).thenReturn(mixed);
         when(mixed.inNamespace(NAMESPACE)).thenReturn(namespaced);
         when(namespaced.withName(ReferenceGrantClient.NAME)).thenReturn(named);
         when(namespaced.resource(Mockito.any(ReferenceGrant.class))).thenAnswer(inv -> {
-            applied.set(inv.getArgument(0));
+            written.set(inv.getArgument(0));
             return applyResource;
         });
         when(applyResource.fieldManager(anyString())).thenReturn(applyResource);
+        when(applyResource.forceConflicts()).thenReturn(applyResource);
+        when(named.lockResourceVersion(anyString())).thenReturn(lockedForDelete);
 
         grantClient = new ReferenceGrantClient(client, "core-operator");
     }
 
+    private static ReferenceGrant grantWith(Map<String, String> labels, String resourceVersion) {
+        return new ReferenceGrantBuilder().withNewMetadata()
+                .withLabels(labels).withResourceVersion(resourceVersion).endMetadata().build();
+    }
+
+    private static ReferenceGrant ownedGrant(String resourceVersion) {
+        return grantWith(Map.of(MANAGED_BY, "core-operator"), resourceVersion);
+    }
+
+    private static KubernetesClientException failure(int code) {
+        return new KubernetesClientException("status " + code, code, null);
+    }
+
+    // === create / update ===
+
     @Test
-    void createsGrantWithSortedFromAndAllTargets() {
+    void createsAbsentGrantCreateOnlyWithSortedFromAndAllTargets() {
         when(named.get()).thenReturn(null);
 
         grantClient.apply(NAMESPACE, Set.of("sat-b", "sat-a"));
 
-        ReferenceGrant grant = applied.get();
+        verify(applyResource).create();
+        verify(applyResource, never()).serverSideApply();
+        ReferenceGrant grant = written.get();
         assertThat(grant.getMetadata().getName()).isEqualTo("composite-fallback-routes");
         assertThat(grant.getMetadata().getNamespace()).isEqualTo(NAMESPACE);
         assertThat(grant.getMetadata().getResourceVersion()).isNull();
@@ -79,15 +107,21 @@ class ReferenceGrantClientTest {
     }
 
     @Test
-    void setsRequiredLabelsAndKeepsExistingOnes() {
-        ReferenceGrant existing = new ReferenceGrantBuilder().withNewMetadata()
-                .withLabels(Map.of("existing", "label")).withResourceVersion("7").endMetadata().build();
-        when(named.get()).thenReturn(existing);
+    void updatesOwnedGrantWithResourceVersionAndRequiredLabels() {
+        Map<String, String> existingLabels = new HashMap<>();
+        existingLabels.put("existing", "label");
+        existingLabels.put(MANAGED_BY, "core-operator");
+        when(named.get()).thenReturn(grantWith(existingLabels, "7"));
 
         grantClient.apply(NAMESPACE, Set.of("sat"));
 
-        Map<String, String> labels = applied.get().getMetadata().getLabels();
-        assertThat(labels)
+        verify(applyResource).fieldManager("core-operator");
+        verify(applyResource).forceConflicts();
+        verify(applyResource).serverSideApply();
+        verify(applyResource, never()).create();
+        ReferenceGrant grant = written.get();
+        assertThat(grant.getMetadata().getResourceVersion()).isEqualTo("7");
+        assertThat(grant.getMetadata().getLabels())
                 .containsEntry("existing", "label")
                 .containsEntry("app.kubernetes.io/name", "core-operator")
                 .containsEntry("app.kubernetes.io/part-of", "Cloud-Core")
@@ -95,78 +129,177 @@ class ReferenceGrantClientTest {
                 .containsEntry("app.kubernetes.io/managed-by-operator", "core-operator")
                 .containsEntry("app.kubernetes.io/processed-by-operator", "istiod")
                 .doesNotContainKey("deployment.netcracker.com/sessionId");
-        assertThat(applied.get().getMetadata().getResourceVersion()).isEqualTo("7");
     }
 
     @Test
     void doesNotTakeOverGrantWithoutManagedByLabel() {
-        ReferenceGrant foreignCreated = new ReferenceGrantBuilder().withNewMetadata().withResourceVersion("3").endMetadata().build();
-        when(named.get()).thenReturn(foreignCreated);
+        when(named.get()).thenReturn(grantWith(null, "3"));
 
         grantClient.apply(NAMESPACE, Set.of("sat"));
         grantClient.apply(NAMESPACE, Set.of());
 
-        assertThat(applied.get()).isNull();
-        verify(named, never()).delete();
+        assertThat(written.get()).isNull();
+        verify(applyResource, never()).create();
+        verify(applyResource, never()).serverSideApply();
+        verify(named, never()).lockResourceVersion(anyString());
         assertThat(grantClient.shouldBeManagedByCoreOperator(NAMESPACE)).isFalse();
     }
 
     @Test
-    void skipsGrantManagedByAnotherOperator() {
-        ReferenceGrant foreign = new ReferenceGrantBuilder().withNewMetadata()
-                .withLabels(Map.of("app.kubernetes.io/managed-by", "other-operator")).endMetadata().build();
-        when(named.get()).thenReturn(foreign);
+    void doesNotTouchGrantManagedByAnotherOperator() {
+        when(named.get()).thenReturn(grantWith(Map.of(MANAGED_BY, "other-operator"), "3"));
 
         grantClient.apply(NAMESPACE, Set.of("sat"));
         grantClient.apply(NAMESPACE, Set.of());
 
-        assertThat(applied.get()).isNull();
-        verify(named, never()).delete();
+        assertThat(written.get()).isNull();
+        verify(named, never()).lockResourceVersion(anyString());
     }
 
     @Test
-    void deletesOwnedGrantWhenNoSatellites() {
-        ReferenceGrant owned = new ReferenceGrantBuilder().withNewMetadata()
-                .withLabels(Map.of("app.kubernetes.io/managed-by", "core-operator")).endMetadata().build();
-        when(named.get()).thenReturn(owned);
+    void grantCreatedConcurrentlyIsNotAdoptedOnRetry() {
+        // first attempt: absent -> create fails with "already exists"
+        when(named.get()).thenReturn(null);
+        KubernetesClientException alreadyExists = failure(409);
+        when(applyResource.create()).thenThrow(alreadyExists);
+
+        assertThatThrownBy(() -> grantClient.apply(NAMESPACE, Set.of("sat"))).isSameAs(alreadyExists);
+
+        // retry: the concurrent creator's grant has no managed-by label -> skipped
+        when(named.get()).thenReturn(grantWith(null, "1"));
+        grantClient.apply(NAMESPACE, Set.of("sat"));
+
+        verify(applyResource, never()).serverSideApply();
+    }
+
+    // === remove ===
+
+    @Test
+    void removeDeletesOwnedGrantWithObservedResourceVersion() {
+        when(named.get()).thenReturn(ownedGrant("42"));
 
         grantClient.apply(NAMESPACE, Set.of());
 
-        verify(named).delete();
-        assertThat(applied.get()).isNull();
+        verify(named).lockResourceVersion("42");
+        verify(lockedForDelete).delete();
     }
 
     @Test
-    void doesNothingWhenNoSatellitesAndGrantAbsent() {
+    void emptySatelliteSetRemovesGrant() {
+        when(named.get()).thenReturn(ownedGrant("5"));
+
+        grantClient.apply(NAMESPACE, Set.of());
+
+        verify(named).lockResourceVersion("5");
+        verify(lockedForDelete).delete();
+        assertThat(written.get()).isNull();
+    }
+
+    @Test
+    void removeDoesNothingWhenGrantAbsent() {
         when(named.get()).thenReturn(null);
 
         grantClient.apply(NAMESPACE, Set.of());
 
-        verify(named, never()).delete();
-        assertThat(applied.get()).isNull();
+        verify(named, never()).lockResourceVersion(anyString());
     }
 
     @Test
-    void clientErrorsOtherThanConflictAreNonRetryable() {
-        when(named.get()).thenReturn(null);
-        for (int code : new int[]{400, 403, 404, 422}) {
-            when(applyResource.serverSideApply()).thenThrow(new KubernetesClientException("err", code, null));
-            assertThatThrownBy(() -> grantClient.apply(NAMESPACE, Set.of("sat")))
-                    .as("status %d", code)
-                    .isInstanceOf(NonRetryableK8sException.class);
-        }
+    void removeRethrowsPreconditionConflictSoItIsRetried() {
+        when(named.get()).thenReturn(ownedGrant("5"));
+        KubernetesClientException conflict = failure(409);
+        when(lockedForDelete.delete()).thenThrow(conflict);
+
+        assertThatThrownBy(() -> grantClient.apply(NAMESPACE, Set.of())).isSameAs(conflict);
+    }
+
+    // === Gateway API limit ===
+
+    @Test
+    void failsWithoutCallingKubernetesWhenMoreThanSixteenSourceNamespaces() {
+        Set<String> tooMany = namespaces(17);
+
+        assertThatThrownBy(() -> grantClient.apply(NAMESPACE, tooMany))
+                .isInstanceOf(NonRetryableK8sException.class)
+                .hasMessage("Cannot update ReferenceGrant baseline-ns/composite-fallback-routes: "
+                        + "17 source namespaces exceed the Gateway API limit of 16; grant left unchanged.");
+
+        verifyNoInteractions(client);
     }
 
     @Test
-    void conflictAndServerErrorsAreRetryable() {
+    void sixteenSourceNamespacesAreAllowed() {
         when(named.get()).thenReturn(null);
-        for (int code : new int[]{408, 409, 429, 500, 503}) {
-            KubernetesClientException failure = new KubernetesClientException("err", code, null);
-            when(applyResource.serverSideApply()).thenThrow(failure);
-            assertThatThrownBy(() -> grantClient.apply(NAMESPACE, Set.of("sat")))
-                    .as("status %d", code)
-                    .isSameAs(failure);
-        }
+
+        grantClient.apply(NAMESPACE, namespaces(16));
+
+        assertThat(written.get().getSpec().getFrom()).hasSize(16);
+    }
+
+    private static Set<String> namespaces(int count) {
+        return new HashSet<>(IntStream.rangeClosed(1, count).mapToObj(i -> "sat-" + i).toList());
+    }
+
+    // === failure classification: the whole operation, read included ===
+
+    @ParameterizedTest
+    @ValueSource(ints = {400, 401, 403, 404, 422})
+    void clientErrorsAreNotRetriedOnRead(int code) {
+        when(named.get()).thenThrow(failure(code));
+
+        assertThatThrownBy(() -> grantClient.apply(NAMESPACE, Set.of("sat")))
+                .isInstanceOf(NonRetryableK8sException.class);
+        assertThatThrownBy(() -> grantClient.apply(NAMESPACE, Set.of()))
+                .isInstanceOf(NonRetryableK8sException.class);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {400, 403, 404, 422})
+    void clientErrorsAreNotRetriedOnCreate(int code) {
+        when(named.get()).thenReturn(null);
+        when(applyResource.create()).thenThrow(failure(code));
+
+        assertThatThrownBy(() -> grantClient.apply(NAMESPACE, Set.of("sat")))
+                .isInstanceOf(NonRetryableK8sException.class);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {400, 403, 404, 422})
+    void clientErrorsAreNotRetriedOnUpdate(int code) {
+        when(named.get()).thenReturn(ownedGrant("1"));
+        when(applyResource.serverSideApply()).thenThrow(failure(code));
+
+        assertThatThrownBy(() -> grantClient.apply(NAMESPACE, Set.of("sat")))
+                .isInstanceOf(NonRetryableK8sException.class);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {400, 403, 422})
+    void clientErrorsAreNotRetriedOnDelete(int code) {
+        when(named.get()).thenReturn(ownedGrant("1"));
+        when(lockedForDelete.delete()).thenThrow(failure(code));
+
+        assertThatThrownBy(() -> grantClient.apply(NAMESPACE, Set.of()))
+                .isInstanceOf(NonRetryableK8sException.class);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {408, 409, 429, 500, 503})
+    void conflictsThrottlingAndServerErrorsAreRetriedOnEveryStep(int code) {
+        KubernetesClientException failure = failure(code);
+
+        when(named.get()).thenThrow(failure);
+        assertThatThrownBy(() -> grantClient.apply(NAMESPACE, Set.of("sat"))).isSameAs(failure);
+        assertThatThrownBy(() -> grantClient.apply(NAMESPACE, Set.of())).isSameAs(failure);
+
+        Mockito.reset(named);
+        when(named.get()).thenReturn(null);
+        when(applyResource.create()).thenThrow(failure);
+        assertThatThrownBy(() -> grantClient.apply(NAMESPACE, Set.of("sat"))).isSameAs(failure);
+
+        when(named.get()).thenReturn(ownedGrant("1"));
+        when(applyResource.serverSideApply()).thenThrow(failure);
+        assertThatThrownBy(() -> grantClient.apply(NAMESPACE, Set.of("sat"))).isSameAs(failure);
     }
 
     @Test
@@ -174,8 +307,10 @@ class ReferenceGrantClientTest {
         when(named.get()).thenReturn(null);
         assertThat(grantClient.shouldBeManagedByCoreOperator(NAMESPACE)).isTrue();
 
-        when(named.get()).thenReturn(new ReferenceGrantBuilder().withNewMetadata()
-                .withLabels(Map.of("app.kubernetes.io/managed-by", "other")).endMetadata().build());
+        when(named.get()).thenReturn(ownedGrant("1"));
+        assertThat(grantClient.shouldBeManagedByCoreOperator(NAMESPACE)).isTrue();
+
+        when(named.get()).thenReturn(grantWith(Map.of(MANAGED_BY, "other"), "1"));
         assertThat(grantClient.shouldBeManagedByCoreOperator(NAMESPACE)).isFalse();
     }
 }

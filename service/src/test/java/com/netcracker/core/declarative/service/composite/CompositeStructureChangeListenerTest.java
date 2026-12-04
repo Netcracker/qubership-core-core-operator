@@ -34,7 +34,7 @@ class CompositeStructureChangeListenerTest {
         when(topologyConfigMapPublisher.publish(any(), any())).thenReturn(CompletableFuture.completedFuture(null));
 
         referenceGrantPublisher = mock(ReferenceGrantPublisher.class);
-        when(referenceGrantPublisher.publish(any())).thenReturn(CompletableFuture.completedFuture(null));
+        when(referenceGrantPublisher.publish(any(), any())).thenReturn(CompletableFuture.completedFuture(null));
 
         composite = mock(Composite.class);
         compositeCRHolder = mock(CompositeCRHolder.class);
@@ -127,7 +127,7 @@ class CompositeStructureChangeListenerTest {
         listener.onStructureUpdated(event);
 
         ArgumentCaptor<CompositeStructure> captor = ArgumentCaptor.forClass(CompositeStructure.class);
-        verify(referenceGrantPublisher).publish(captor.capture());
+        verify(referenceGrantPublisher).publish(captor.capture(), eq(composite));
         assertEquals("ns-b", captor.getValue().satellites().get(0).origin());
     }
 
@@ -141,6 +141,30 @@ class CompositeStructureChangeListenerTest {
 
         assertDoesNotThrow(() -> listener.onStructureUpdated(event));
 
-        verify(referenceGrantPublisher).publish(any());
+        verify(referenceGrantPublisher).publish(any(), any());
+    }
+
+    @Test
+    void referenceGrantIsPublishedEvenWhenTopologyPublishThrowsSynchronously() {
+        when(topologyConfigMapPublisher.publish(any(), any())).thenThrow(new RuntimeException("cannot serialize"));
+        CompositeStructureUpdateEvent event = createEvent(Map.of(
+                "composite/sample/structure/ns-a/compositeRole", "baseline"
+        ));
+
+        assertDoesNotThrow(() -> listener.onStructureUpdated(event));
+
+        verify(referenceGrantPublisher).publish(any(), eq(composite));
+    }
+
+    @Test
+    void topologyIsPublishedEvenWhenReferenceGrantPublishThrowsSynchronously() {
+        when(referenceGrantPublisher.publish(any(), any())).thenThrow(new RuntimeException("bad spec"));
+        CompositeStructureUpdateEvent event = createEvent(Map.of(
+                "composite/sample/structure/ns-a/compositeRole", "baseline"
+        ));
+
+        assertDoesNotThrow(() -> listener.onStructureUpdated(event));
+
+        verify(topologyConfigMapPublisher).publish(any(), eq(composite));
     }
 }

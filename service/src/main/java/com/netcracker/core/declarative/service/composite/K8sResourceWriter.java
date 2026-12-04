@@ -16,7 +16,7 @@ import java.util.concurrent.CompletionStage;
  * Asynchronously runs Kubernetes write operations with retry support.
  * <p>
  * Uses exponential backoff (3s -> 6s -> 12s -> 24s -> 30s max) for retries
- * on failure, up to 10 attempts. A {@link NonRetryableK8sException} (4xx other than 408/409/429)
+ * on failure, up to 10 retries after the first attempt (within 5 minutes). A {@link NonRetryableK8sException} (4xx other than 408/409/429)
  * aborts retrying immediately.
  */
 @ApplicationScoped
