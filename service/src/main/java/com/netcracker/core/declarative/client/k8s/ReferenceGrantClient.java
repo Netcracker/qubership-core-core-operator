@@ -8,7 +8,6 @@ import io.fabric8.kubernetes.api.model.gatewayapi.v1.ReferenceGrantTo;
 import io.fabric8.kubernetes.api.model.gatewayapi.v1.ReferenceGrantToBuilder;
 import io.fabric8.kubernetes.client.KubernetesClient;
 import io.fabric8.kubernetes.client.KubernetesClientException;
-import io.fabric8.kubernetes.client.dsl.NonNamespaceOperation;
 import io.fabric8.kubernetes.client.dsl.Resource;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -60,8 +59,13 @@ public class ReferenceGrantClient extends OwnedResourceClient<ReferenceGrant> {
     }
 
     @Override
-    protected NonNamespaceOperation<ReferenceGrant, ?, Resource<ReferenceGrant>> operation(String namespace) {
-        return client.resources(ReferenceGrant.class).inNamespace(namespace);
+    protected Resource<ReferenceGrant> named(String namespace, String name) {
+        return client.resources(ReferenceGrant.class).inNamespace(namespace).withName(name);
+    }
+
+    @Override
+    protected Resource<ReferenceGrant> resourceOf(String namespace, ReferenceGrant item) {
+        return client.resources(ReferenceGrant.class).inNamespace(namespace).resource(item);
     }
 
     @Override
@@ -116,7 +120,7 @@ public class ReferenceGrantClient extends OwnedResourceClient<ReferenceGrant> {
                         NAME, namespace, MANAGED_BY_CORE_OPERATOR);
                 return;
             }
-            operation(namespace).withName(NAME)
+            named(namespace, NAME)
                     .lockResourceVersion(existing.getMetadata().getResourceVersion())
                     .delete();
         });
@@ -131,11 +135,10 @@ public class ReferenceGrantClient extends OwnedResourceClient<ReferenceGrant> {
     @Override
     protected void write(String namespace, ReferenceGrant desired, boolean exists) {
         if (!exists) {
-            operation(namespace).resource(desired).create();
+            resourceOf(namespace, desired).create();
             return;
         }
-        operation(namespace)
-                .resource(desired)
+        resourceOf(namespace, desired)
                 .fieldManager(MANAGED_BY_CORE_OPERATOR)
                 .forceConflicts()
                 .serverSideApply();

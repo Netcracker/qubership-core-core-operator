@@ -4,7 +4,6 @@ import io.fabric8.kubernetes.api.model.ConfigMap;
 import io.fabric8.kubernetes.api.model.ConfigMapBuilder;
 import io.fabric8.kubernetes.api.model.HasMetadata;
 import io.fabric8.kubernetes.client.KubernetesClient;
-import io.fabric8.kubernetes.client.dsl.NonNamespaceOperation;
 import io.fabric8.kubernetes.client.dsl.Resource;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -28,8 +27,13 @@ public class ConfigMapClient extends OwnedResourceClient<ConfigMap> {
     }
 
     @Override
-    protected NonNamespaceOperation<ConfigMap, ?, Resource<ConfigMap>> operation(String namespace) {
-        return client.configMaps().inNamespace(namespace);
+    protected Resource<ConfigMap> named(String namespace, String name) {
+        return client.configMaps().inNamespace(namespace).withName(name);
+    }
+
+    @Override
+    protected Resource<ConfigMap> resourceOf(String namespace, ConfigMap item) {
+        return client.configMaps().inNamespace(namespace).resource(item);
     }
 
     /**

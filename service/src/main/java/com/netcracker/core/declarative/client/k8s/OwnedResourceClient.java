@@ -4,7 +4,6 @@ import io.fabric8.kubernetes.api.model.HasMetadata;
 import io.fabric8.kubernetes.api.model.ObjectMeta;
 import io.fabric8.kubernetes.api.model.OwnerReference;
 import io.fabric8.kubernetes.api.model.OwnerReferenceBuilder;
-import io.fabric8.kubernetes.client.dsl.NonNamespaceOperation;
 import io.fabric8.kubernetes.client.dsl.Resource;
 import lombok.extern.slf4j.Slf4j;
 
@@ -35,9 +34,14 @@ public abstract class OwnedResourceClient<T extends HasMetadata> {
     public static final String PART_OF_CLOUD_CORE = "Cloud-Core";
 
     /**
-     * @return namespaced operation for the managed kind
+     * @return the existing resource {@code name} in {@code namespace} (it may not exist)
      */
-    protected abstract NonNamespaceOperation<T, ?, Resource<T>> operation(String namespace);
+    protected abstract Resource<T> named(String namespace, String name);
+
+    /**
+     * @return the handle for writing {@code item}
+     */
+    protected abstract Resource<T> resourceOf(String namespace, T item);
 
     /**
      * Whether an existing resource without the {@code managed-by} label is taken over by core-operator.
@@ -55,8 +59,7 @@ public abstract class OwnedResourceClient<T extends HasMetadata> {
      * @param exists whether the resource existed when its ownership was checked
      */
     protected void write(String namespace, T desired, boolean exists) {
-        operation(namespace)
-                .resource(desired)
+        resourceOf(namespace, desired)
                 .fieldManager(MANAGED_BY_CORE_OPERATOR)
                 .serverSideApply();
     }
@@ -118,7 +121,7 @@ public abstract class OwnedResourceClient<T extends HasMetadata> {
     }
 
     protected final T get(String name, String namespace) {
-        return operation(namespace).withName(name).get();
+        return named(namespace, name).get();
     }
 
     private Map<String, String> resolveLabels(T existing, Map<String, String> desiredLabels) {
