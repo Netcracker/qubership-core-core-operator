@@ -1,0 +1,53 @@
+{{- if and (eq .Values.SERVICE_MESH_TYPE "Istio") (empty .Values.BASELINE_ORIGIN) }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: '{{ .Values.SERVICE_NAME }}-referencegrant-manager'
+  namespace: '{{ .Values.NAMESPACE }}'
+  labels:
+    deployer.cleanup/allow: "true"
+    app.kubernetes.io/name: '{{ .Values.SERVICE_NAME }}'
+    app.kubernetes.io/part-of: 'Cloud-Core'
+    app.kubernetes.io/managed-by: 'saasDeployer'
+    deployment.netcracker.com/sessionId: '{{ .Values.DEPLOYMENT_SESSION_ID }}'
+rules:
+  - apiGroups:
+      - gateway.networking.k8s.io
+    resources:
+      - referencegrants
+    resourceNames:
+      - composite-fallback-routes
+    verbs:
+      - get
+      - update
+      - patch
+      - delete
+  # create cannot be restricted by resourceNames
+  - apiGroups:
+      - gateway.networking.k8s.io
+    resources:
+      - referencegrants
+    verbs:
+      - create
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: '{{ .Values.SERVICE_NAME }}-referencegrant-manager'
+  namespace: '{{ .Values.NAMESPACE }}'
+  labels:
+    deployer.cleanup/allow: "true"
+    app.kubernetes.io/name: '{{ .Values.SERVICE_NAME }}'
+    app.kubernetes.io/part-of: 'Cloud-Core'
+    app.kubernetes.io/managed-by: 'saasDeployer'
+    deployment.netcracker.com/sessionId: '{{ .Values.DEPLOYMENT_SESSION_ID }}'
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: '{{ .Values.SERVICE_NAME }}-referencegrant-manager'
+subjects:
+  - kind: ServiceAccount
+    name: '{{ .Values.SERVICE_NAME }}'
+    namespace: '{{ .Values.NAMESPACE }}'
+{{- end }}

@@ -1,6 +1,7 @@
 package com.netcracker.core.declarative.service.composite;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.netcracker.core.declarative.client.k8s.ConfigMapClient;
 import com.netcracker.core.declarative.resources.composite.Composite;
 import com.netcracker.core.declarative.service.CloudProviderResolver;
 import com.netcracker.core.declarative.service.composite.model.CompositeStructure;
@@ -8,6 +9,7 @@ import com.netcracker.core.declarative.service.composite.model.CompositeStructur
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
+import org.eclipse.microprofile.config.inject.ConfigProperty;
 
 import java.util.Map;
 import java.util.concurrent.CompletionStage;
@@ -19,23 +21,30 @@ import static com.netcracker.core.declarative.service.composite.TopologyConfigMa
  * Writes the {@value TopologyConfigMap#NAME} ConfigMap from a {@link CompositeStructure}.
  * <p>
  * Stamps the resolved cloud provider onto the structure, serializes the payload, and persists it
- * via {@link ConfigMapWriter}.
+ * via an in-order {@link SerialWriteQueue}: writes are serialized, so a retrying older write can never put an older
+ * topology back, and every caller's future completes when its own snapshot was written.
  */
 @ApplicationScoped
 @Slf4j
 public class TopologyConfigMapPublisher {
 
-    private final ConfigMapWriter configMapWriter;
+    private final ConfigMapClient configMapClient;
+    private final String namespace;
+    private final SerialWriteQueue<Snapshot> writes;
     private final ObjectMapper objectMapper;
     private final CloudProviderResolver cloudProviderResolver;
 
     @Inject
-    public TopologyConfigMapPublisher(ConfigMapWriter configMapWriter,
+    public TopologyConfigMapPublisher(K8sResourceWriter writer,
+                                      ConfigMapClient configMapClient,
+                                      @ConfigProperty(name = "cloud.microservice.namespace") String namespace,
                                       ObjectMapper objectMapper,
                                       CloudProviderResolver cloudProviderResolver) {
-        this.configMapWriter = configMapWriter;
+        this.configMapClient = configMapClient;
+        this.namespace = namespace;
         this.objectMapper = objectMapper;
         this.cloudProviderResolver = cloudProviderResolver;
+        this.writes = SerialWriteQueue.inOrder(writer, "ConfigMap '" + NAME + "'", this::write);
     }
 
     /**
@@ -60,7 +69,15 @@ public class TopologyConfigMapPublisher {
         }
 
         Map<String, String> data = Map.of(DATA_KEY, json);
-        return configMapWriter.requestUpdate(NAME, data, owner)
+        return writes.submit(new Snapshot(data, owner))
                 .thenRun(() -> log.info("Successfully published ConfigMap '{}'", NAME));
+    }
+
+    private void write(Snapshot snapshot) {
+        configMapClient.createOrUpdate(NAME, namespace, snapshot.data(), snapshot.owner());
+    }
+
+    /** Desired content of the ConfigMap and the Composite CR that owns it. */
+    private record Snapshot(Map<String, String> data, Composite owner) {
     }
 }
