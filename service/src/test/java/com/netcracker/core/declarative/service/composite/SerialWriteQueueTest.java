@@ -5,7 +5,10 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -49,7 +52,7 @@ class SerialWriteQueueTest {
         writer.releaseAll();
 
         assertThat(written).hasSizeLessThanOrEqualTo(2).containsOnly(50);
-        assertThat(submissions).allSatisfy(s -> assertThat(s.toCompletableFuture()).isCompleted());
+        assertThat(submissions).hasSize(50).allSatisfy(s -> assertThat(s.toCompletableFuture()).isCompleted());
     }
 
     @Test
@@ -117,7 +120,7 @@ class SerialWriteQueueTest {
             @Override
             public CompletionStage<Void> submit(String description, Runnable operation) {
                 if (firstWrite.get() == null) {
-                    java.util.concurrent.CompletableFuture<Void> done = new java.util.concurrent.CompletableFuture<>();
+                    CompletableFuture<Void> done = new CompletableFuture<>();
                     firstWrite.set(() -> {
                         operation.run();
                         done.complete(null);
@@ -125,7 +128,7 @@ class SerialWriteQueueTest {
                     return done;
                 }
                 operation.run();
-                return java.util.concurrent.CompletableFuture.completedFuture(null);
+                return CompletableFuture.completedFuture(null);
             }
         };
         SerialWriteQueue<Integer> queue = SerialWriteQueue.inOrder(writer, "thing", written::add);
@@ -136,16 +139,13 @@ class SerialWriteQueueTest {
         firstWrite.get().run();
 
         held.get(backlog - 1).toCompletableFuture().get(10, TimeUnit.SECONDS);
-        assertThat(written).hasSize(backlog);
-        assertThat(written).isSorted();
-        assertThat(written.get(0)).isEqualTo(1);
-        assertThat(written.get(backlog - 1)).isEqualTo(backlog);
+        assertThat(written).hasSize(backlog).isSorted().startsWith(1).endsWith(backlog);
     }
 
     @Test
     void drainNeitherLosesNorRepeatsWritesWhenCompletionsMixInlineAndAsync() throws Exception {
         int total = 3_000;
-        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(4);
+        ExecutorService pool = Executors.newFixedThreadPool(4);
         try {
             AtomicInteger calls = new AtomicInteger();
             K8sResourceWriter writer = new K8sResourceWriter() {
@@ -154,19 +154,14 @@ class SerialWriteQueueTest {
                     int n = calls.incrementAndGet();
                     if (n % 3 == 0) {                       // completes inline
                         operation.run();
-                        return java.util.concurrent.CompletableFuture.completedFuture(null);
+                        return CompletableFuture.completedFuture(null);
                     }
                     if (n % 3 == 1) {                       // completes right away on another thread
-                        return java.util.concurrent.CompletableFuture.runAsync(operation, pool);
+                        return CompletableFuture.runAsync(operation, pool);
                     }
-                    return java.util.concurrent.CompletableFuture.runAsync(() -> {   // completes a bit later
-                        try {
-                            Thread.sleep(0, 200_000);
-                        } catch (InterruptedException e) {
-                            Thread.currentThread().interrupt();
-                        }
-                        operation.run();
-                    }, pool);
+                    // completes a bit later
+                    return CompletableFuture.runAsync(operation,
+                            CompletableFuture.delayedExecutor(200, TimeUnit.MICROSECONDS, pool));
                 }
             };
             SerialWriteQueue<Integer> queue = SerialWriteQueue.inOrder(writer, "thing", written::add);

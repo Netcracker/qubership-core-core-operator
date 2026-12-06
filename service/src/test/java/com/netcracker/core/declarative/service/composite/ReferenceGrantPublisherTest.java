@@ -130,7 +130,7 @@ class ReferenceGrantPublisherTest {
                 new NamespaceRoles(null, "sat", null)), composite(BASELINE_SPEC));
 
         verify(referenceGrantClient).apply(NAMESPACE, Set.of());
-        verify(referenceGrantClient, never()).apply(eq(NAMESPACE), eq(Set.of("sat")));
+        verify(referenceGrantClient, never()).apply(NAMESPACE, Set.of("sat"));
     }
 
     @Test

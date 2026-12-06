@@ -36,7 +36,6 @@ import java.util.concurrent.CompletionStage;
 public class ReferenceGrantPublisher {
     static final String ISTIO = "Istio";
 
-    private final ReferenceGrantClient referenceGrantClient;
     private final CompositeCRHolder compositeCRHolder;
     private final String meshType;
     private final String namespace;
@@ -48,7 +47,6 @@ public class ReferenceGrantPublisher {
                                    CompositeCRHolder compositeCRHolder,
                                    @ConfigProperty(name = "service.mesh.type", defaultValue = "Core") String meshType,
                                    @ConfigProperty(name = "cloud.microservice.namespace") String namespace) {
-        this.referenceGrantClient = referenceGrantClient;
         this.compositeCRHolder = compositeCRHolder;
         this.meshType = meshType;
         this.namespace = namespace;

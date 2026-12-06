@@ -165,8 +165,11 @@ class ConfigMapClientTest {
         KubernetesClientException forbidden = new KubernetesClientException("forbidden", 403, null);
         when(applyResult.applyResource().serverSideApply()).thenThrow(forbidden);
 
+        ConfigMapClient configMapClient = new ConfigMapClient(client);
+        Map<String, String> data = Map.of("k", "v");
+
         KubernetesClientException thrown = assertThrows(KubernetesClientException.class,
-                () -> new ConfigMapClient(client).createOrUpdate(CONFIG_MAP_NAME, NAMESPACE, Map.of("k", "v")));
+                () -> configMapClient.createOrUpdate(CONFIG_MAP_NAME, NAMESPACE, data));
 
         assertSame(forbidden, thrown);
     }
@@ -178,8 +181,11 @@ class ConfigMapClientTest {
         KubernetesClientException forbidden = new KubernetesClientException("forbidden", 403, null);
         when(applyResult.namedResource().get()).thenThrow(forbidden);
 
+        ConfigMapClient configMapClient = new ConfigMapClient(client);
+        Map<String, String> data = Map.of("k", "v");
+
         KubernetesClientException thrown = assertThrows(KubernetesClientException.class,
-                () -> new ConfigMapClient(client).createOrUpdate(CONFIG_MAP_NAME, NAMESPACE, Map.of("k", "v")));
+                () -> configMapClient.createOrUpdate(CONFIG_MAP_NAME, NAMESPACE, data));
 
         assertSame(forbidden, thrown);
     }

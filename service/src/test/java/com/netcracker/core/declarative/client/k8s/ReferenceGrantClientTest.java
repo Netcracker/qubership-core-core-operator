@@ -33,6 +33,7 @@ import static org.mockito.Mockito.when;
 class ReferenceGrantClientTest {
 
     private static final String NAMESPACE = "baseline-ns";
+    private static final Set<String> SATELLITES = Set.of("sat");
     private static final String MANAGED_BY = "app.kubernetes.io/managed-by";
 
     private KubernetesClient client;
@@ -163,7 +164,7 @@ class ReferenceGrantClientTest {
         KubernetesClientException alreadyExists = failure(409);
         when(applyResource.create()).thenThrow(alreadyExists);
 
-        assertThatThrownBy(() -> grantClient.apply(NAMESPACE, Set.of("sat"))).isSameAs(alreadyExists);
+        assertThatThrownBy(() -> grantClient.apply(NAMESPACE, SATELLITES)).isSameAs(alreadyExists);
 
         // retry: the concurrent creator's grant has no managed-by label -> skipped
         when(named.get()).thenReturn(grantWith(null, "1"));
@@ -247,7 +248,7 @@ class ReferenceGrantClientTest {
     void clientErrorsAreNotRetriedOnRead(int code) {
         when(named.get()).thenThrow(failure(code));
 
-        assertThatThrownBy(() -> grantClient.apply(NAMESPACE, Set.of("sat")))
+        assertThatThrownBy(() -> grantClient.apply(NAMESPACE, SATELLITES))
                 .isInstanceOf(NonRetryableK8sException.class);
         assertThatThrownBy(() -> grantClient.apply(NAMESPACE, Set.of()))
                 .isInstanceOf(NonRetryableK8sException.class);
@@ -259,7 +260,7 @@ class ReferenceGrantClientTest {
         when(named.get()).thenReturn(null);
         when(applyResource.create()).thenThrow(failure(code));
 
-        assertThatThrownBy(() -> grantClient.apply(NAMESPACE, Set.of("sat")))
+        assertThatThrownBy(() -> grantClient.apply(NAMESPACE, SATELLITES))
                 .isInstanceOf(NonRetryableK8sException.class);
     }
 
@@ -269,7 +270,7 @@ class ReferenceGrantClientTest {
         when(named.get()).thenReturn(ownedGrant("1"));
         when(applyResource.serverSideApply()).thenThrow(failure(code));
 
-        assertThatThrownBy(() -> grantClient.apply(NAMESPACE, Set.of("sat")))
+        assertThatThrownBy(() -> grantClient.apply(NAMESPACE, SATELLITES))
                 .isInstanceOf(NonRetryableK8sException.class);
     }
 
@@ -289,17 +290,17 @@ class ReferenceGrantClientTest {
         KubernetesClientException failure = failure(code);
 
         when(named.get()).thenThrow(failure);
-        assertThatThrownBy(() -> grantClient.apply(NAMESPACE, Set.of("sat"))).isSameAs(failure);
+        assertThatThrownBy(() -> grantClient.apply(NAMESPACE, SATELLITES)).isSameAs(failure);
         assertThatThrownBy(() -> grantClient.apply(NAMESPACE, Set.of())).isSameAs(failure);
 
         Mockito.reset(named);
         when(named.get()).thenReturn(null);
         when(applyResource.create()).thenThrow(failure);
-        assertThatThrownBy(() -> grantClient.apply(NAMESPACE, Set.of("sat"))).isSameAs(failure);
+        assertThatThrownBy(() -> grantClient.apply(NAMESPACE, SATELLITES)).isSameAs(failure);
 
         when(named.get()).thenReturn(ownedGrant("1"));
         when(applyResource.serverSideApply()).thenThrow(failure);
-        assertThatThrownBy(() -> grantClient.apply(NAMESPACE, Set.of("sat"))).isSameAs(failure);
+        assertThatThrownBy(() -> grantClient.apply(NAMESPACE, SATELLITES)).isSameAs(failure);
     }
 
     @Test
