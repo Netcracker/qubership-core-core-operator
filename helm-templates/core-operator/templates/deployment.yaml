@@ -111,6 +111,8 @@ spec:
                         fieldPath: metadata.namespace
                 -   name: MICROSERVICE_NAME
                     value: '{{ .Values.SERVICE_NAME }}'
+                -   name: SERVICE_MESH_TYPE
+                    value: '{{ .Values.SERVICE_MESH_TYPE }}'
                 -   name: CONSUL_ENABLED
                     value: '{{ .Values.CONSUL_ENABLED }}'
                 -   name: CONSUL_URL

@@ -23,6 +23,7 @@ import static org.mockito.Mockito.*;
 class CompositeStructureChangeListenerTest {
 
     private TopologyConfigMapPublisher topologyConfigMapPublisher;
+    private ReferenceGrantPublisher referenceGrantPublisher;
     private CompositeCRHolder compositeCRHolder;
     private Composite composite;
     private CompositeStructureChangeListener listener;
@@ -31,6 +32,9 @@ class CompositeStructureChangeListenerTest {
     void setUp() {
         topologyConfigMapPublisher = mock(TopologyConfigMapPublisher.class);
         when(topologyConfigMapPublisher.publish(any(), any())).thenReturn(CompletableFuture.completedFuture(null));
+
+        referenceGrantPublisher = mock(ReferenceGrantPublisher.class);
+        when(referenceGrantPublisher.publish(any(), any())).thenReturn(CompletableFuture.completedFuture(null));
 
         composite = mock(Composite.class);
         compositeCRHolder = mock(CompositeCRHolder.class);
@@ -41,7 +45,8 @@ class CompositeStructureChangeListenerTest {
         listener = new CompositeStructureChangeListener(
                 compositeStructureTransformer,
                 compositeCRHolder,
-                topologyConfigMapPublisher
+                topologyConfigMapPublisher,
+                referenceGrantPublisher
         );
     }
 
@@ -110,5 +115,56 @@ class CompositeStructureChangeListenerTest {
                 })
                 .toList();
         return new CompositeStructureUpdateEvent(values, 0);
+    }
+
+    @Test
+    void publishesReferenceGrantWithTransformedStructure() {
+        CompositeStructureUpdateEvent event = createEvent(Map.of(
+                "composite/sample/structure/ns-a/compositeRole", "baseline",
+                "composite/sample/structure/ns-b/compositeRole", "satellite"
+        ));
+
+        listener.onStructureUpdated(event);
+
+        ArgumentCaptor<CompositeStructure> captor = ArgumentCaptor.forClass(CompositeStructure.class);
+        verify(referenceGrantPublisher).publish(captor.capture(), eq(composite));
+        assertEquals("ns-b", captor.getValue().satellites().get(0).origin());
+    }
+
+    @Test
+    void referenceGrantIsPublishedEvenWhenTopologyPublishFails() {
+        when(topologyConfigMapPublisher.publish(any(), any()))
+                .thenReturn(CompletableFuture.failedFuture(new RuntimeException("boom")));
+        CompositeStructureUpdateEvent event = createEvent(Map.of(
+                "composite/sample/structure/ns-a/compositeRole", "baseline"
+        ));
+
+        assertDoesNotThrow(() -> listener.onStructureUpdated(event));
+
+        verify(referenceGrantPublisher).publish(any(), any());
+    }
+
+    @Test
+    void referenceGrantIsPublishedEvenWhenTopologyPublishThrowsSynchronously() {
+        when(topologyConfigMapPublisher.publish(any(), any())).thenThrow(new RuntimeException("cannot serialize"));
+        CompositeStructureUpdateEvent event = createEvent(Map.of(
+                "composite/sample/structure/ns-a/compositeRole", "baseline"
+        ));
+
+        assertDoesNotThrow(() -> listener.onStructureUpdated(event));
+
+        verify(referenceGrantPublisher).publish(any(), eq(composite));
+    }
+
+    @Test
+    void topologyIsPublishedEvenWhenReferenceGrantPublishThrowsSynchronously() {
+        when(referenceGrantPublisher.publish(any(), any())).thenThrow(new RuntimeException("bad spec"));
+        CompositeStructureUpdateEvent event = createEvent(Map.of(
+                "composite/sample/structure/ns-a/compositeRole", "baseline"
+        ));
+
+        assertDoesNotThrow(() -> listener.onStructureUpdated(event));
+
+        verify(topologyConfigMapPublisher).publish(any(), eq(composite));
     }
 }

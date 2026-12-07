@@ -5,6 +5,7 @@ import io.fabric8.kubernetes.api.model.ConfigMapBuilder;
 import io.fabric8.kubernetes.api.model.ConfigMapList;
 import io.fabric8.kubernetes.api.model.ObjectMeta;
 import io.fabric8.kubernetes.client.KubernetesClient;
+import io.fabric8.kubernetes.client.KubernetesClientException;
 import io.fabric8.kubernetes.client.dsl.*;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
@@ -18,6 +19,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
@@ -100,10 +103,11 @@ class ConfigMapClientTest {
             return null;
         });
 
-        return new ApplyResult(appliedConfigMapRef, wasApplied);
+        return new ApplyResult(appliedConfigMapRef, wasApplied, configMapResource, namedConfigMapResource);
     }
 
-    private record ApplyResult(AtomicReference<ConfigMap> appliedConfigMapRef, AtomicBoolean wasApplied) {}
+    private record ApplyResult(AtomicReference<ConfigMap> appliedConfigMapRef, AtomicBoolean wasApplied,
+                               Resource<ConfigMap> applyResource, Resource<ConfigMap> namedResource) {}
 
     @Test
     void shouldIncludeResourceVersionFromExistingConfigMap() {
@@ -152,6 +156,48 @@ class ConfigMapClientTest {
         new ConfigMapClient(client).createOrUpdate(CONFIG_MAP_NAME, NAMESPACE, Map.of("k", "v"));
 
         assertFalse(applyResult.wasApplied().get());
+    }
+
+    @Test
+    void clientErrorOnWriteIsRethrownUnchangedSoItIsRetried() {
+        KubernetesClient client = mock(KubernetesClient.class);
+        ApplyResult applyResult = prepareConfigMapMocks(client, null);
+        KubernetesClientException forbidden = new KubernetesClientException("forbidden", 403, null);
+        when(applyResult.applyResource().serverSideApply()).thenThrow(forbidden);
+
+        ConfigMapClient configMapClient = new ConfigMapClient(client);
+        Map<String, String> data = Map.of("k", "v");
+
+        KubernetesClientException thrown = assertThrows(KubernetesClientException.class,
+                () -> configMapClient.createOrUpdate(CONFIG_MAP_NAME, NAMESPACE, data));
+
+        assertSame(forbidden, thrown);
+    }
+
+    @Test
+    void clientErrorOnReadIsRethrownUnchangedSoItIsRetried() {
+        KubernetesClient client = mock(KubernetesClient.class);
+        ApplyResult applyResult = prepareConfigMapMocks(client, null);
+        KubernetesClientException forbidden = new KubernetesClientException("forbidden", 403, null);
+        when(applyResult.namedResource().get()).thenThrow(forbidden);
+
+        ConfigMapClient configMapClient = new ConfigMapClient(client);
+        Map<String, String> data = Map.of("k", "v");
+
+        KubernetesClientException thrown = assertThrows(KubernetesClientException.class,
+                () -> configMapClient.createOrUpdate(CONFIG_MAP_NAME, NAMESPACE, data));
+
+        assertSame(forbidden, thrown);
+    }
+
+    @Test
+    void absentConfigMapIsStillWrittenWithServerSideApply() {
+        KubernetesClient client = mock(KubernetesClient.class);
+        ApplyResult applyResult = prepareConfigMapMocks(client, null);
+
+        new ConfigMapClient(client).createOrUpdate(CONFIG_MAP_NAME, NAMESPACE, Map.of("k", "v"));
+
+        assertTrue(applyResult.wasApplied().get());
     }
 
     @Test
