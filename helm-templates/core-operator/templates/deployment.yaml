@@ -1,3 +1,4 @@
+{{- $affinityJSON := include "core-operator.affinityJSON" .Values.AFFINITY }}
 ---
 kind: Deployment
 apiVersion: apps/v1
@@ -163,23 +164,22 @@ spec:
                 -   name: java-certs
                     mountPath: /etc/ssl/certs/java
 {{ end }}
-            topologySpreadConstraints:
-{{- if .Values.CLOUD_TOPOLOGIES }}
-{{- range $v := .Values.CLOUD_TOPOLOGIES }}
-              - topologyKey: {{ $v.topologyKey }}
-                maxSkew: {{ $v.maxSkew | default 1 }}
-                whenUnsatisfiable: {{ $v.whenUnsatisfiable | default "ScheduleAnyway" }}
-                labelSelector:
-                  matchLabels:
-                    name: "{{ $.Values.SERVICE_NAME }}"
+{{- if $affinityJSON }}
+            affinity:
+{{ replace "SERVICE_NAME" .Values.SERVICE_NAME $affinityJSON | mustFromJson | toYaml | indent 14 }}
 {{- end }}
-{{- else }}
-              - maxSkew: 1
-                topologyKey: "{{ .Values.CLOUD_TOPOLOGY_KEY }}"
-                whenUnsatisfiable: ScheduleAnyway
-                labelSelector:
-                  matchLabels:
-                    name: "{{ .Values.SERVICE_NAME }}"
+            topologySpreadConstraints:
+{{- $defaultTopology := dict "topologyKey" .Values.CLOUD_TOPOLOGY_KEY "maxSkew" 1 "whenUnsatisfiable" "ScheduleAnyway" }}
+{{- $selector := dict "matchLabels" (dict "name" .Values.SERVICE_NAME) }}
+{{- range .Values.CLOUD_TOPOLOGIES | default (list $defaultTopology) }}
+{{- $constraint := set (deepCopy .) "labelSelector" $selector }}
+{{- if eq (index $constraint "maxSkew") nil }}
+ {{- $_ := set $constraint "maxSkew" 1 }}
+{{- end }}
+{{- if eq (index $constraint "whenUnsatisfiable") nil }}
+ {{- $_ := set $constraint "whenUnsatisfiable" "ScheduleAnyway" }}
+{{- end }}
+{{- list $constraint | toYaml | nindent 14 }}
 {{- end }}
     selector:
         matchLabels:
