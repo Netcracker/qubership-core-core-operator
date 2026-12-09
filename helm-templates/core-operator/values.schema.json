@@ -56,6 +56,16 @@
           "type": "string"
         }
       ]
+    },
+    "objectOrString": {
+      "anyOf": [
+        {
+          "type": "object"
+        },
+        {
+          "type": "string"
+        }
+      ]
     }
   },
   "examples": [
@@ -203,6 +213,33 @@
       ],
       "title": "The MONITORING_ENABLED schema"
     },
+    "AFFINITY": {
+      "$id": "#/properties/AFFINITY",
+      "$ref": "#/definitions/objectOrString",
+      "title": "The AFFINITY schema",
+      "description": "Kubernetes affinity settings as an object, a YAML or JSON string, or the output of Map.toString(). Use SERVICE_NAME where a workload name is needed. The chart substitutes the service name in its Pod template.",
+      "default": {},
+      "internal": true,
+      "examples": [
+        {
+          "podAntiAffinity": {
+            "requiredDuringSchedulingIgnoredDuringExecution": [
+              {
+                "labelSelector": {
+                  "matchLabels": {
+                    "name": "SERVICE_NAME"
+                  }
+                },
+                "matchLabelKeys": [
+                  "pod-template-hash"
+                ],
+                "topologyKey": "topology.kubernetes.io/zone"
+              }
+            ]
+          }
+        }
+      ]
+    },
     "CLOUD_TOPOLOGY_KEY": {
       "$id": "#/properties/CLOUD_TOPOLOGY_KEY",
       "type": "string",
@@ -294,11 +331,17 @@
       "$id": "#/properties/CLOUD_TOPOLOGIES",
       "type": "array",
       "title": "Topologies settings for topologySpreadConstraints",
-      "description": "Array of topologies settings for topologySpreadConstraints. Each array item must contain at least 'topologyKey' attribute. Other supported attributes are 'maxSkew' and 'whenUnsatisfiable' - optional.",
-      "default": "- topologyKey: kubernetes.io/hostname",
+      "description": "Kubernetes topology spread constraints. Supply topologyKey for each entry. If omitted, maxSkew defaults to 1 and whenUnsatisfiable defaults to ScheduleAnyway. Ensure minDomains is positive and use it only with whenUnsatisfiable set to DoNotSchedule. Exclude name from matchLabelKeys because the workload template adds it to labelSelector. The installer is responsible for supplying valid constraints.",
+      "default": [],
       "internal": true,
       "examples": [
-        "- topologyKey: kubernetes.io/hostname"
+        [
+          {
+            "topologyKey": "kubernetes.io/hostname",
+            "maxSkew": 1,
+            "whenUnsatisfiable": "ScheduleAnyway"
+          }
+        ]
       ]
     },
     "K8S_SERVICE_TYPE": {
