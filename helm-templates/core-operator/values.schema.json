@@ -60,13 +60,15 @@
   },
   "examples": [
     {
+      "DEPLOYMENT_SESSION_ID": "516736bf-d4b7-4900-beab-9599573ac8a8",
       "PAAS_PLATFORM": "KUBERNETES",
+      "PAAS_VERSION": "1.30.0",
       "API_DBAAS_ADDRESS": "http://dbaas-aggregator.dbaas:8080",
       "CPU_REQUEST": "100m",
-      "CPU_LIMIT": "4",
+      "CPU_LIMIT": "1",
       "IMAGE_REPOSITORY": "",
-      "MEMORY_LIMIT": "904Mi",
-      "MEM_ARGS": "-Xms128m -Xmx128m -Xss512k -XX:MetaspaceSize=128m -XX:MaxMetaspaceSize=128m -XX:ReservedCodeCacheSize=64M -XX:CodeCacheMinimumFreeSpace=4M -XX:CompressedClassSpaceSize=32M -XX:MinMetaspaceExpansion=1M -XX:MaxMetaspaceExpansion=8M -XX:CodeCacheExpansionSize=256k",
+      "MEMORY_LIMIT": "380Mi",
+      "MEM_ARGS": "-XX:+UseSerialGC -Xms32m -Xmx96m -Xss256k -XX:MetaspaceSize=64m -XX:MaxMetaspaceSize=128m -XX:CompressedClassSpaceSize=32m -XX:MinMetaspaceExpansion=1m -XX:MaxMetaspaceExpansion=8m -XX:MaxDirectMemorySize=10m -XX:ReservedCodeCacheSize=32m -XX:CodeCacheExpansionSize=256k -XX:MinHeapFreeRatio=20 -XX:MaxHeapFreeRatio=40",
       "NAMESPACE": "",
       "SERVICE_NAME": "core-operator",
       "REPLICAS": 1,
@@ -87,7 +89,6 @@
       "COMPOSITE_PLATFORM": false,
       "ENVOY_UID": "0",
       "DISABLE_DEPRECATED_API": false,
-      "PAAS_VERSION": "",
       "K8S_SERVICE_TYPE": "HEADLESS"
     }
   ],
